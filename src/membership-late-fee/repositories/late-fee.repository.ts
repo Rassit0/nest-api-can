@@ -138,6 +138,12 @@ export class LateFeeRepository {
     tx: Prisma.TransactionClient,
     parentChargeId: string,
   ) {
+    // Bloquear primero el cargo padre serializa creaciones concurrentes de mora
+    // sobre el mismo cargo incluso entre múltiples conexiones/instancias de PostgreSQL.
+    if (typeof (tx as any).$queryRaw === 'function') {
+      await lockChargeForUpdate(tx, parentChargeId);
+    }
+
     const charge = await tx.charge.findFirst({
       where: {
         parentChargeId,

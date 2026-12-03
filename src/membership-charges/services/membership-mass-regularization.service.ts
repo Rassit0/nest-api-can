@@ -343,6 +343,42 @@ export class MembershipMassRegularizationService {
       };
     }
 
+    if (!this.lateFeeService.tryAcquireDailyLock()) {
+      this.membershipChargesService.releaseDailyLock();
+      const warning =
+        'El proceso diario de cálculo de moras acaba de iniciar (Cron Job). Intente nuevamente en unos instantes.';
+      this.logger.warn(warning);
+      return {
+        mode: 'EXECUTION',
+        evaluatedAt: evaluationDate.toISOString(),
+        completed: false,
+        membershipRegularization: {
+          evaluatedMemberships: 0,
+          pendingChargesDetected: 0,
+          chargesToGenerate: 0,
+          chargesGenerated: 0,
+          skippedCount: 0,
+          skippedReasons: [],
+          totalAmount: 0,
+          items: [],
+        },
+        lateFeeRegularization: {
+          evaluatedCharges: 0,
+          lateFeesDetected: 0,
+          lateFeesToRegularize: 0,
+          lateFeesRegularized: 0,
+          createdCount: 0,
+          updatedCount: 0,
+          skippedCount: 0,
+          skippedReasons: [],
+          totalAmount: 0,
+          items: [],
+        },
+        warnings: [warning],
+        errors: [],
+      };
+    }
+
     this.isProcessing = true;
     const warnings: string[] = [];
     const errors: string[] = [];
@@ -473,33 +509,52 @@ export class MembershipMassRegularizationService {
       }
 
       // PASO 2: Regularización de mora (evalúa cargos existentes y los recién creados en Paso 1)
-      const lateFeeReport =
-        await this.lateFeeService.applyDailyLateFeesWithReport(evaluationDate);
+      try {
+        const lateFeeReport =
+          await this.lateFeeService.applyDailyLateFeesWithReport(
+            evaluationDate,
+            { lockAlreadyAcquired: true },
+          );
 
-      if (lateFeeReport.concurrentSkip) {
+        if (lateFeeReport.concurrentSkip) {
+          lateFeeCompleted = false;
+        }
+
+        lateFeeSummary = {
+          evaluatedCharges: lateFeeReport.evaluatedCharges,
+          lateFeesDetected: lateFeeReport.lateFeesDetected,
+          lateFeesToRegularize: lateFeeReport.lateFeesToRegularize,
+          lateFeesRegularized: lateFeeReport.lateFeesRegularized,
+          createdCount: lateFeeReport.createdCount,
+          updatedCount: lateFeeReport.updatedCount,
+          skippedCount: lateFeeReport.skippedCount,
+          skippedReasons: lateFeeReport.skippedReasons,
+          totalAmount: lateFeeReport.totalAmount,
+          items: lateFeeReport.items.slice(0, MAX_DETAIL_ITEMS),
+        };
+
+        warnings.push(...lateFeeReport.warnings);
+        errors.push(...lateFeeReport.errors);
+
+        this.logger.log(
+          `Regularización integral finalizada: ${chargesGenerated} cargos generados, ${lateFeeReport.lateFeesRegularized} moras regularizadas.`,
+        );
+      } catch (lateFeeError: unknown) {
         lateFeeCompleted = false;
+        const message =
+          lateFeeError instanceof Error
+            ? lateFeeError.message
+            : 'Error inesperado al regularizar moras';
+        this.logger.error(
+          'Error crítico en Paso 2 (regularización de mora). Los cargos generados en Paso 1 se conservan íntegros:',
+          lateFeeError,
+        );
+        errors.push(
+          `Error en regularización de mora (Paso 2): ${message}. Los cargos de membresía ya generados se conservaron; puede volver a ejecutar la regularización para completar las moras pendientes sin duplicados.`,
+        );
       }
-
-      lateFeeSummary = {
-        evaluatedCharges: lateFeeReport.evaluatedCharges,
-        lateFeesDetected: lateFeeReport.lateFeesDetected,
-        lateFeesToRegularize: lateFeeReport.lateFeesToRegularize,
-        lateFeesRegularized: lateFeeReport.lateFeesRegularized,
-        createdCount: lateFeeReport.createdCount,
-        updatedCount: lateFeeReport.updatedCount,
-        skippedCount: lateFeeReport.skippedCount,
-        skippedReasons: lateFeeReport.skippedReasons,
-        totalAmount: lateFeeReport.totalAmount,
-        items: lateFeeReport.items.slice(0, MAX_DETAIL_ITEMS),
-      };
-
-      warnings.push(...lateFeeReport.warnings);
-      errors.push(...lateFeeReport.errors);
-
-      this.logger.log(
-        `Regularización integral finalizada: ${chargesGenerated} cargos generados, ${lateFeeReport.lateFeesRegularized} moras regularizadas.`,
-      );
     } finally {
+      this.lateFeeService.releaseDailyLock();
       this.membershipChargesService.releaseDailyLock();
       this.isProcessing = false;
     }

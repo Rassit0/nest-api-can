@@ -670,6 +670,96 @@ describe('MembershipMassRegularizationService — Regularización Integral de Me
       createdChargesInMemory.filter((c) => c.membershipId === 'mem-ok'),
     ).toHaveLength(1);
   });
+
+  it('14. Fallo total en Etapa 2 tras Etapa 1 exitosa: preserva reporte de Etapa 1, libera bloqueos y la re-ejecución recupera moras sin duplicar cargos', async () => {
+    const evalDate = new Date('2026-01-15T23:59:59.999Z');
+    const membership = buildMembership();
+    membershipRepo.getMembershipsForMassRegularization.mockResolvedValue([
+      membership,
+    ]);
+
+    // Primera ejecución: Etapa 1 crea el cargo, Etapa 2 falla completamente antes de evaluar cargos
+    lateFeeRepo.findOverdueCharges.mockRejectedValueOnce(
+      new Error('LATE_FEE_QUERY_TIMEOUT'),
+    );
+
+    const partialRun = await service.executeMassRegularization(evalDate);
+    expect(partialRun.completed).toBe(false);
+    expect(partialRun.membershipRegularization.chargesGenerated).toBe(1);
+    expect(partialRun.lateFeeRegularization.lateFeesRegularized).toBe(0);
+    expect(partialRun.errors[0]).toContain('LATE_FEE_QUERY_TIMEOUT');
+    expect(partialRun.errors[0]).toContain('Paso 2');
+    // Los locks deben haberse liberado en finally
+    expect(service.isRunning()).toBe(false);
+    expect(membershipChargesService.isDailyProcessing()).toBe(false);
+    expect(lateFeeService.isDailyProcessing()).toBe(false);
+
+    // Segunda ejecución: Etapa 1 no duplica el cargo y Etapa 2 completa la mora pendiente
+    lateFeeRepo.findOverdueCharges.mockImplementation(async () =>
+      createdChargesInMemory
+        .filter((c) => c.type === TypeMembershipCharge.RECURRING_FEE)
+        .map((c) => ({
+          id: c.id,
+          dueDate: c.dueDate,
+          description: c.description,
+          amount: c.amount,
+          pendingAmount: c.pendingAmount,
+          status: c.status,
+          membershipCharges: [
+            {
+              playerMembershipId: membership.id,
+              playerMembership: membership,
+            },
+          ],
+        })) as any,
+    );
+
+    const recoveryRun = await service.executeMassRegularization(evalDate);
+    expect(recoveryRun.completed).toBe(true);
+    expect(recoveryRun.membershipRegularization.chargesGenerated).toBe(0);
+    expect(recoveryRun.lateFeeRegularization.lateFeesRegularized).toBe(1);
+    expect(
+      createdChargesInMemory.filter(
+        (c) => c.type === TypeMembershipCharge.RECURRING_FEE,
+      ),
+    ).toHaveLength(1);
+    expect(
+      createdChargesInMemory.filter(
+        (c) => c.type === TypeMembershipCharge.LATE_FEE,
+      ),
+    ).toHaveLength(1);
+  });
+
+  it('15. Exclusión mutua con MembershipLateFeeCron: retiene lock de moras durante Etapa 1 y libera lock de cargos si moras ya estaba ocupado', async () => {
+    const evalDate = new Date('2026-01-15T23:59:59.999Z');
+
+    // 15a: Si MembershipLateFeeCron ya tiene el lock, manual no bloquea cargos ni interfiere
+    expect(lateFeeService.tryAcquireDailyLock()).toBe(true);
+    const blockedByLateFee = await service.executeMassRegularization(evalDate);
+    expect(blockedByLateFee.completed).toBe(false);
+    expect(blockedByLateFee.warnings[0]).toContain('Cron Job');
+    expect(membershipChargesService.isDailyProcessing()).toBe(false);
+    lateFeeService.releaseDailyLock();
+
+    // 15b: Mientras Etapa 1 de manual está activa, Cron de moras detecta lock tomado y cede
+    const membership = buildMembership();
+    let lateFeeCronConcurrentSkip = false;
+    membershipRepo.getMembershipsForMassRegularization.mockImplementationOnce(
+      async () => {
+        const cronAttempt = await lateFeeService.applyDailyLateFeesWithReport(
+          evalDate,
+        );
+        lateFeeCronConcurrentSkip = cronAttempt.concurrentSkip;
+        return [membership];
+      },
+    );
+
+    const manualRun = await service.executeMassRegularization(evalDate);
+    expect(lateFeeCronConcurrentSkip).toBe(true);
+    expect(manualRun.completed).toBe(true);
+    expect(lateFeeService.isDailyProcessing()).toBe(false);
+    expect(membershipChargesService.isDailyProcessing()).toBe(false);
+  });
 });
 
 describe('Autorización de Regularización Integral (REGULARIZE_MEMBERSHIP_CHARGES)', () => {

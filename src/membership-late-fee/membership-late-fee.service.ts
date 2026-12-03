@@ -68,6 +68,16 @@ export class MembershipLateFeeService {
     return this.isProcessing;
   }
 
+  public tryAcquireDailyLock(): boolean {
+    if (this.isProcessing) return false;
+    this.isProcessing = true;
+    return true;
+  }
+
+  public releaseDailyLock(): void {
+    this.isProcessing = false;
+  }
+
   /**
    * Proceso principal para aplicar recargos a todos los cargos vencidos en el sistema.
    * Este método puede ser llamado por un Cron Job todas las noches.
@@ -217,8 +227,10 @@ export class MembershipLateFeeService {
    */
   async applyDailyLateFeesWithReport(
     evaluationDate: Date = DateUtils.getEndOfLocalDayInUTC(new Date()),
+    options?: { lockAlreadyAcquired?: boolean },
   ): Promise<LateFeeRegularizationReport> {
-    if (this.isProcessing) {
+    const manageLock = !options?.lockAlreadyAcquired;
+    if (manageLock && this.isProcessing) {
       const warning =
         'El proceso diario de cálculo de recargos ya se encuentra en ejecución. Omitiendo llamada concurrente.';
       this.logger.warn(warning);
@@ -239,7 +251,9 @@ export class MembershipLateFeeService {
       };
     }
 
-    this.isProcessing = true;
+    if (manageLock) {
+      this.isProcessing = true;
+    }
     const skippedMap = new Map<string, number>();
     const addSkip = (reason: string) =>
       skippedMap.set(reason, (skippedMap.get(reason) || 0) + 1);
@@ -343,7 +357,9 @@ export class MembershipLateFeeService {
 
       this.logger.log('Proceso de recargos finalizado.');
     } finally {
-      this.isProcessing = false;
+      if (manageLock) {
+        this.isProcessing = false;
+      }
     }
 
     const lateFeesRegularized = createdCount + updatedCount;
