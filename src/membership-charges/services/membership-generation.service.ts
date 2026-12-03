@@ -12,13 +12,34 @@ import {
 } from '../membership-billing.utils';
 import { simulateAllCycles, SimulatedCycle } from '../membership-cycles.engine';
 import { MembershipChargeFactory } from '../membership-charge.factory';
-import { TypeMembershipCharge } from 'src/generated/prisma/client';
+import {
+  PlayerMembershipStatus,
+  StatusCharge,
+  TypeMembershipCharge,
+} from 'src/generated/prisma/client';
 import { CycleBatch } from '../interfaces/membership-charge.types';
 import { DateUtils } from 'src/utils/date.utils';
 import { MembershipLateFeeService } from '../../membership-late-fee/membership-late-fee.service';
-import { StatusCharge } from 'src/generated/prisma/client';
 import { MembershipChargeRepository } from '../repositories/membership-charge.repository';
 import { MembershipRepository } from '../repositories/membership.repository';
+
+export interface PendingMembershipChargePreview {
+  membershipId: string;
+  type: TypeMembershipCharge;
+  description: string;
+  dueDate: Date;
+  amount: number;
+  billingYear: number | null;
+  billingMonth: number | null;
+  billingCycle: number | null;
+  membershipStatus: PlayerMembershipStatus;
+}
+
+export interface MembershipPendingChargesPreview {
+  membershipId: string;
+  pendingCharges: PendingMembershipChargePreview[];
+  skipReason: string | null;
+}
 
 @Injectable()
 export class MembershipGenerationService {
@@ -37,6 +58,7 @@ export class MembershipGenerationService {
     options?: {
       chargeRegistration?: boolean;
       skipCurrentMonthRecurringFee?: boolean;
+      skipInlineLateFee?: boolean;
     },
   ): Promise<string[]> {
     const chargeIds: string[] = [];
@@ -46,7 +68,7 @@ export class MembershipGenerationService {
         : !membership.isMigrated || membership.chargeRegistrationOnMigration;
 
     if (shouldChargeRegistration) {
-      const regId = await this.ensureRegistrationCharge(tx, membership);
+      const regId = await this.ensureRegistrationCharge(tx, membership, options);
       if (regId) chargeIds.push(regId);
     }
     const recIds = await this.ensureRecurringCharges(
@@ -62,6 +84,9 @@ export class MembershipGenerationService {
   public async ensureRegistrationCharge(
     tx: Prisma.TransactionClient,
     membership: PlayerMembershipWithRelations,
+    options?: {
+      skipInlineLateFee?: boolean;
+    },
   ): Promise<string | null> {
     const startYear = membership.startedAt.getUTCFullYear();
     const startMonth = membership.startedAt.getUTCMonth() + 1;
@@ -96,34 +121,36 @@ export class MembershipGenerationService {
     });
 
     // Generate late fee if applicable
-    const evaluationDate = DateUtils.getEndOfLocalDayInUTC(new Date());
-    const lateFeePreview = this.lateFeeService.calculateLateFeePure(
-      charge.id,
-      charge.dueDate,
-      membership.teamSeason as any,
-      membership as any,
-      evaluationDate,
-    );
+    if (!options?.skipInlineLateFee) {
+      const evaluationDate = DateUtils.getEndOfLocalDayInUTC(new Date());
+      const lateFeePreview = this.lateFeeService.calculateLateFeePure(
+        charge.id,
+        charge.dueDate,
+        membership.teamSeason as any,
+        membership as any,
+        evaluationDate,
+      );
 
-    if (lateFeePreview.totalLateFeeAmount > 0) {
-      await tx.charge.create({
-        data: {
-          parentChargeId: charge.id,
-          chargeCategory: 'LATE_FEE',
-          description: `Mora sobre: ${charge.description} (${lateFeePreview.penaltyDays} días de retraso)`,
-          amount: lateFeePreview.totalLateFeeAmount,
-          pendingAmount: lateFeePreview.totalLateFeeAmount,
-          dueDate: evaluationDate,
-          status: StatusCharge.PENDING,
-          membershipCharges: {
-            create: {
-              type: TypeMembershipCharge.LATE_FEE,
-              playerMembershipId: membership.id,
-              createdByCron: false,
+      if (lateFeePreview.totalLateFeeAmount > 0) {
+        await tx.charge.create({
+          data: {
+            parentChargeId: charge.id,
+            chargeCategory: 'LATE_FEE',
+            description: `Mora sobre: ${charge.description} (${lateFeePreview.penaltyDays} días de retraso)`,
+            amount: lateFeePreview.totalLateFeeAmount,
+            pendingAmount: lateFeePreview.totalLateFeeAmount,
+            dueDate: evaluationDate,
+            status: StatusCharge.PENDING,
+            membershipCharges: {
+              create: {
+                type: TypeMembershipCharge.LATE_FEE,
+                playerMembershipId: membership.id,
+                createdByCron: false,
+              },
             },
           },
-        },
-      });
+        });
+      }
     }
 
     return charge.id;
@@ -135,6 +162,7 @@ export class MembershipGenerationService {
     evaluationDate: Date,
     options?: {
       skipCurrentMonthRecurringFee?: boolean;
+      skipInlineLateFee?: boolean;
     },
   ): Promise<string[]> {
     const allCycles = simulateAllCycles(membership);
@@ -173,6 +201,7 @@ export class MembershipGenerationService {
         tx,
         membership,
         allCycles,
+        options,
       );
       if (spId) generatedIds.push(spId);
     } else {
@@ -245,6 +274,9 @@ export class MembershipGenerationService {
     tx: Prisma.TransactionClient,
     membership: PlayerMembershipWithRelations,
     allCycles: SimulatedCycle[],
+    options?: {
+      skipInlineLateFee?: boolean;
+    },
   ): Promise<string | null> {
     if (membership.isMigrated) {
       await this.membershipRepo.updateNextGenerationPointer(
@@ -301,34 +333,36 @@ export class MembershipGenerationService {
         });
 
         // Generate late fee if applicable
-        const evaluationDate = DateUtils.getEndOfLocalDayInUTC(new Date());
-        const lateFeePreview = this.lateFeeService.calculateLateFeePure(
-          charge.id,
-          charge.dueDate,
-          membership.teamSeason as any,
-          membership as any,
-          evaluationDate,
-        );
+        if (!options?.skipInlineLateFee) {
+          const evaluationDate = DateUtils.getEndOfLocalDayInUTC(new Date());
+          const lateFeePreview = this.lateFeeService.calculateLateFeePure(
+            charge.id,
+            charge.dueDate,
+            membership.teamSeason as any,
+            membership as any,
+            evaluationDate,
+          );
 
-        if (lateFeePreview.totalLateFeeAmount > 0) {
-          await tx.charge.create({
-            data: {
-              parentChargeId: charge.id,
-              chargeCategory: 'LATE_FEE',
-              description: `Mora sobre: ${charge.description} (${lateFeePreview.penaltyDays} días de retraso)`,
-              amount: lateFeePreview.totalLateFeeAmount,
-              pendingAmount: lateFeePreview.totalLateFeeAmount,
-              dueDate: evaluationDate,
-              status: StatusCharge.PENDING,
-              membershipCharges: {
-                create: {
-                  type: TypeMembershipCharge.LATE_FEE,
-                  playerMembershipId: membership.id,
-                  createdByCron: false,
+          if (lateFeePreview.totalLateFeeAmount > 0) {
+            await tx.charge.create({
+              data: {
+                parentChargeId: charge.id,
+                chargeCategory: 'LATE_FEE',
+                description: `Mora sobre: ${charge.description} (${lateFeePreview.penaltyDays} días de retraso)`,
+                amount: lateFeePreview.totalLateFeeAmount,
+                pendingAmount: lateFeePreview.totalLateFeeAmount,
+                dueDate: evaluationDate,
+                status: StatusCharge.PENDING,
+                membershipCharges: {
+                  create: {
+                    type: TypeMembershipCharge.LATE_FEE,
+                    playerMembershipId: membership.id,
+                    createdByCron: false,
+                  },
                 },
               },
-            },
-          });
+            });
+          }
         }
 
         return charge.id;
@@ -346,6 +380,7 @@ export class MembershipGenerationService {
     existingChargesSet: Set<string>,
     options?: {
       skipCurrentMonthRecurringFee?: boolean;
+      skipInlineLateFee?: boolean;
     },
   ): Promise<{ nextPointer: Date | null; chargeIds: string[] }> {
     let nextPointer: Date | null = generationDate;
@@ -424,6 +459,7 @@ export class MembershipGenerationService {
           batch.cycles,
           existingChargesSet,
           batch.groupDueDate,
+          options,
         );
         chargeIds.push(...batchIds);
 
@@ -593,6 +629,9 @@ export class MembershipGenerationService {
     cycles: SimulatedCycle[],
     existingChargesSet?: Set<string>,
     groupDueDate?: Date,
+    options?: {
+      skipInlineLateFee?: boolean;
+    },
   ): Promise<{ lastGeneratedCycle: SimulatedCycle | null; count: number; chargeIds: string[] }> {
     const billingFrequency =
       membership.teamSeason.billingConfig?.billingFrequency || 'MONTHLY';
@@ -617,34 +656,36 @@ export class MembershipGenerationService {
         });
 
         // Generate late fee if applicable
-        const evaluationDate = DateUtils.getEndOfLocalDayInUTC(new Date());
-        const lateFeePreview = this.lateFeeService.calculateLateFeePure(
-          charge.id,
-          charge.dueDate,
-          membership.teamSeason as any,
-          membership as any,
-          evaluationDate,
-        );
+        if (!options?.skipInlineLateFee) {
+          const evaluationDate = DateUtils.getEndOfLocalDayInUTC(new Date());
+          const lateFeePreview = this.lateFeeService.calculateLateFeePure(
+            charge.id,
+            charge.dueDate,
+            membership.teamSeason as any,
+            membership as any,
+            evaluationDate,
+          );
 
-        if (lateFeePreview.totalLateFeeAmount > 0) {
-          await tx.charge.create({
-            data: {
-              parentChargeId: charge.id,
-              chargeCategory: 'LATE_FEE',
-              description: `Mora sobre: ${charge.description} (${lateFeePreview.penaltyDays} días de retraso)`,
-              amount: lateFeePreview.totalLateFeeAmount,
-              pendingAmount: lateFeePreview.totalLateFeeAmount,
-              dueDate: evaluationDate,
-              status: StatusCharge.PENDING,
-              membershipCharges: {
-                create: {
-                  type: TypeMembershipCharge.LATE_FEE,
-                  playerMembershipId: membership.id,
-                  createdByCron: false,
+          if (lateFeePreview.totalLateFeeAmount > 0) {
+            await tx.charge.create({
+              data: {
+                parentChargeId: charge.id,
+                chargeCategory: 'LATE_FEE',
+                description: `Mora sobre: ${charge.description} (${lateFeePreview.penaltyDays} días de retraso)`,
+                amount: lateFeePreview.totalLateFeeAmount,
+                pendingAmount: lateFeePreview.totalLateFeeAmount,
+                dueDate: evaluationDate,
+                status: StatusCharge.PENDING,
+                membershipCharges: {
+                  create: {
+                    type: TypeMembershipCharge.LATE_FEE,
+                    playerMembershipId: membership.id,
+                    createdByCron: false,
+                  },
                 },
               },
-            },
-          });
+            });
+          }
         }
 
         chargeIds.push(charge.id);
@@ -684,5 +725,283 @@ export class MembershipGenerationService {
     }
 
     return nextCycles;
+  }
+
+  /**
+   * Simula en modo de solo lectura (CERO escrituras en base de datos) los cargos
+   * exigibles pendientes de generación para una membresía, reutilizando exactamente
+   * las mismas reglas del motor de facturación (`ensureMembershipCharges`).
+   */
+  public async previewPendingCharges(
+    tx: Prisma.TransactionClient | PrismaService,
+    membership: PlayerMembershipWithRelations,
+    evaluationDate: Date,
+    options?: {
+      chargeRegistration?: boolean;
+      skipCurrentMonthRecurringFee?: boolean;
+    },
+  ): Promise<MembershipPendingChargesPreview> {
+    if (
+      membership.status === PlayerMembershipStatus.WITHDRAWN ||
+      membership.status === PlayerMembershipStatus.FINISHED
+    ) {
+      if (
+        !membership.nextRecurringChargeGenerationDate ||
+        membership.nextRecurringChargeGenerationDate > evaluationDate
+      ) {
+        return {
+          membershipId: membership.id,
+          pendingCharges: [],
+          skipReason:
+            'Membresía finalizada o retirada sin ciclos pendientes exigibles',
+        };
+      }
+    }
+
+    const pendingCharges: PendingMembershipChargePreview[] = [];
+
+    // 1. Evaluar inscripción pendiente
+    const shouldChargeRegistration =
+      options?.chargeRegistration !== undefined
+        ? options.chargeRegistration
+        : !membership.isMigrated || membership.chargeRegistrationOnMigration;
+
+    if (shouldChargeRegistration) {
+      const startYear = membership.startedAt.getUTCFullYear();
+      const startMonth = membership.startedAt.getUTCMonth() + 1;
+      const exists = await this.chargeRepo.checkRegistrationChargeExists(
+        tx,
+        membership.id,
+        startYear,
+        startMonth,
+      );
+
+      if (!exists) {
+        const { baseAmount, netAmount, appliedDiscounts } =
+          calculateRegistrationFee(membership);
+        if (baseAmount > 0) {
+          const disciplineName =
+            membership.teamSeason.team?.club?.discipline?.name || 'Disciplina';
+          const teamName = membership.teamSeason.team?.name || 'Equipo';
+          const seasonName = membership.teamSeason.season.name;
+          const categoryName =
+            membership.teamSeasonCategories?.category?.name || 'Categoría';
+
+          pendingCharges.push({
+            membershipId: membership.id,
+            type: TypeMembershipCharge.REGISTRATION,
+            description:
+              `Inscripción - Equipo de ${disciplineName} (${teamName}, ${categoryName} - ${seasonName})` +
+              formatDiscountsDescription(appliedDiscounts),
+            dueDate: membership.startedAt,
+            amount: netAmount,
+            billingYear: startYear,
+            billingMonth: startMonth,
+            billingCycle: null,
+            membershipStatus: membership.status,
+          });
+        }
+      }
+    }
+
+    // 2. Evaluar ciclos de temporada o recurrentes
+    const allCycles = simulateAllCycles(membership);
+    const generationDate = this.resolveGenerationPointer(
+      membership,
+      allCycles,
+      evaluationDate,
+      options,
+    );
+
+    if (
+      !generationDate &&
+      membership.isMigrated &&
+      membership.nextRecurringChargeGenerationDate !== null
+    ) {
+      return {
+        membershipId: membership.id,
+        pendingCharges,
+        skipReason:
+          pendingCharges.length > 0
+            ? null
+            : 'Membresía migrada sin ciclos recurrentes pendientes',
+      };
+    }
+
+    const isSeasonFeeOnly =
+      membership.teamSeason.billingConfig?.billingType === 'SINGLE_ONLY' ||
+      (membership.teamSeason.billingConfig?.billingType === 'BOTH' &&
+        membership.paymentPlan?.isSinglePayment === true);
+    const isFullPaymentPlan = membership.paymentPlan?.isSinglePayment === true;
+
+    if (isSeasonFeeOnly) {
+      if (!membership.isMigrated) {
+        const startBillingYear = membership.startedAt.getUTCFullYear();
+        const startBillingMonth = membership.startedAt.getUTCMonth() + 1;
+        const exists = await this.chargeRepo.checkSeasonChargeExists(
+          tx,
+          membership.id,
+          startBillingYear,
+          startBillingMonth,
+        );
+
+        if (!exists) {
+          let singlePaymentBaseAmount = 0;
+          let singlePaymentDiscountPercent = 0;
+          for (const cycle of allCycles) {
+            singlePaymentBaseAmount += cycle.baseAmount;
+            singlePaymentDiscountPercent = cycle.discountPercent;
+          }
+
+          const singlePayment = calculateSinglePaymentFee(
+            membership,
+            singlePaymentBaseAmount,
+            singlePaymentDiscountPercent,
+          );
+
+          if (singlePayment.hasSinglePaymentAmount) {
+            const disciplineName =
+              membership.teamSeason.team?.club?.discipline?.name ||
+              'Disciplina';
+            const teamName = membership.teamSeason.team?.name || 'Equipo';
+            const seasonName = membership.teamSeason.season.name;
+            const categoryName =
+              membership.teamSeasonCategories?.category?.name || 'Categoría';
+
+            pendingCharges.push({
+              membershipId: membership.id,
+              type: TypeMembershipCharge.SEASON_FEE,
+              description: `${singlePayment.description} - Equipo de ${disciplineName} (${teamName}, ${categoryName} - ${seasonName})`,
+              dueDate: membership.startedAt,
+              amount: singlePayment.netAmount,
+              billingYear: startBillingYear,
+              billingMonth: startBillingMonth,
+              billingCycle: null,
+              membershipStatus: membership.status,
+            });
+          }
+        }
+      }
+
+      return {
+        membershipId: membership.id,
+        pendingCharges,
+        skipReason:
+          pendingCharges.length > 0
+            ? null
+            : 'Cargo de temporada ya generado o no aplicable',
+      };
+    }
+
+    const billingFrequency =
+      membership.teamSeason.billingConfig?.billingFrequency || 'MONTHLY';
+    const existingChargesSet = await this.fetchExistingChargesSet(
+      tx,
+      membership.id,
+      billingFrequency,
+    );
+
+    const evalDateToUse = isFullPaymentPlan
+      ? DateUtils.getEndOfUTCDay(membership.teamSeason.season.endDate)
+      : evaluationDate;
+
+    const ungeneratedCycles = allCycles.filter(
+      (cycle) =>
+        !this.isCycleGenerated(cycle, existingChargesSet, membership, options),
+    );
+
+    if (generationDate && ungeneratedCycles.length > 0) {
+      const validStartingCycles = ungeneratedCycles.filter((c) => {
+        const cycleGenDate = this.calculateNextGenerationPointer(
+          membership,
+          c.dueDate,
+        );
+        return cycleGenDate && cycleGenDate <= evalDateToUse;
+      });
+
+      if (validStartingCycles.length > 0) {
+        let currentIndex = ungeneratedCycles.indexOf(validStartingCycles[0]);
+        const advanceCycles = Math.max(
+          1,
+          membership.paymentPlan?.advanceCycles || 1,
+        );
+        const seasonEnd = DateUtils.getEndOfUTCDay(
+          membership.teamSeason.season.endDate,
+        );
+
+        while (currentIndex !== -1 && currentIndex < ungeneratedCycles.length) {
+          const cycle = ungeneratedCycles[currentIndex];
+          const cycleGenDate = this.calculateNextGenerationPointer(
+            membership,
+            cycle.dueDate,
+          );
+          if (!cycleGenDate || cycleGenDate > evalDateToUse) {
+            break;
+          }
+
+          const currentBatchAdvanceCycles =
+            cycle.cycleCounter <= advanceCycles
+              ? advanceCycles - cycle.cycleCounter + 1
+              : 1;
+          const batch = this.chunkCyclesByAdvanceConfiguration(
+            ungeneratedCycles,
+            currentIndex,
+            currentBatchAdvanceCycles,
+            seasonEnd,
+          );
+
+          for (const batchCycle of batch.cycles) {
+            if (batchCycle.netAmount >= 0) {
+              pendingCharges.push({
+                membershipId: membership.id,
+                type: TypeMembershipCharge.RECURRING_FEE,
+                description: batchCycle.description,
+                dueDate: batch.groupDueDate || batchCycle.dueDate,
+                amount: batchCycle.netAmount,
+                billingYear: batchCycle.billingYear,
+                billingMonth: batchCycle.billingMonth,
+                billingCycle:
+                  billingFrequency === 'MONTHLY'
+                    ? null
+                    : batchCycle.billingCycle,
+                membershipStatus: membership.status,
+              });
+            }
+          }
+
+          currentIndex += batch.cycles.length > 0 ? batch.cycles.length : 1;
+        }
+      }
+    }
+
+    if (pendingCharges.length > 0) {
+      return {
+        membershipId: membership.id,
+        pendingCharges,
+        skipReason: null,
+      };
+    }
+
+    if (allCycles.length === 0) {
+      return {
+        membershipId: membership.id,
+        pendingCharges: [],
+        skipReason: 'Sin ciclos de facturación aplicables',
+      };
+    }
+
+    if (ungeneratedCycles.length === 0) {
+      return {
+        membershipId: membership.id,
+        pendingCharges: [],
+        skipReason: 'Cargos del período ya generados',
+      };
+    }
+
+    return {
+      membershipId: membership.id,
+      pendingCharges: [],
+      skipReason: 'Próximo ciclo aún no exigible',
+    };
   }
 }

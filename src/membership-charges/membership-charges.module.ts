@@ -13,6 +13,7 @@ import { MembershipManualChargeService } from './services/membership-manual-char
 import { MembershipAdvanceChargeService } from './services/membership-advance-charge.service';
 import { MembershipRecalibrationDateCalculator } from './domain/membership-recalibration-date.calculator';
 import { MembershipLateFeeModule } from '../membership-late-fee/membership-late-fee.module';
+import { MembershipMassRegularizationService } from './services/membership-mass-regularization.service';
 
 @Module({
   imports: [MembershipLateFeeModule],
@@ -20,6 +21,7 @@ import { MembershipLateFeeModule } from '../membership-late-fee/membership-late-
   providers: [
     MembershipChargesService,
     MembershipRegularizationService,
+    MembershipMassRegularizationService,
     PrismaService,
     MembershipPreviewService,
     MembershipGenerationService,
@@ -31,7 +33,7 @@ import { MembershipLateFeeModule } from '../membership-late-fee/membership-late-
     MembershipAdvanceChargeService,
     MembershipRecalibrationDateCalculator,
   ],
-  exports: [MembershipChargesService],
+  exports: [MembershipChargesService, MembershipMassRegularizationService],
 })
 export class MembershipChargesModule {}
 

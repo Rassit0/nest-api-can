@@ -96,6 +96,34 @@ export class MembershipRepository {
     });
   }
 
+  async getMembershipsForMassRegularization(): Promise<
+    PlayerMembershipWithRelations[]
+  > {
+    return this.prisma.playerMembership.findMany({
+      where: {
+        status: {
+          in: [
+            PlayerMembershipStatus.ACTIVE,
+            PlayerMembershipStatus.PENDING_ACTIVE,
+            PlayerMembershipStatus.SUSPENDED,
+            PlayerMembershipStatus.WITHDRAWN,
+            PlayerMembershipStatus.FINISHED,
+          ],
+        },
+        teamSeason: {
+          status: 'ACTIVE',
+          billingConfig: {
+            isEngineActive: true,
+          },
+          season: {
+            status: { in: ['ACTIVE'] },
+          },
+        },
+      },
+      include: playerMembershipInclude,
+    });
+  }
+
   async updateNextGenerationPointer(
     tx: Prisma.TransactionClient | PrismaService,
     membershipId: string,

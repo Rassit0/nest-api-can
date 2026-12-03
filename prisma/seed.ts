@@ -180,6 +180,8 @@ export async function seedStructuralData(prisma: PrismaClient) {
           description = 'Acceso irrestricto a todo el sistema';
         if (permName === 'ACCESS_ALL_TEACHER_GROUPS')
           description = 'Supervisión global sobre todos los grupos del portal docente sin requerir asignación individual';
+        if (permName === 'REGULARIZE_MEMBERSHIP_CHARGES')
+          description = 'Regularizar membresías y mora: permite ejecutar manualmente la regularización de cargos de membresías pendientes y moras correspondientes';
 
         permissionsData.push({
           name: permName,
@@ -220,6 +222,17 @@ export async function seedStructuralData(prisma: PrismaClient) {
     data: permissionsData,
     skipDuplicates: true,
   });
+
+  // 2b. Asegurar descripción actualizada para el permiso específico de regularización integral (idempotente)
+  const regularizePermData = permissionsData.find(
+    (p) => p.name === 'REGULARIZE_MEMBERSHIP_CHARGES',
+  );
+  if (regularizePermData) {
+    await prisma.permission.updateMany({
+      where: { name: regularizePermData.name },
+      data: { description: regularizePermData.description },
+    });
+  }
 
   const allPermissions = await prisma.permission.findMany();
 

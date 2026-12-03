@@ -292,6 +292,7 @@ export class RolesService {
     if (search) {
       where.OR = [
         { name: { contains: search, mode: 'insensitive' } },
+        { description: { contains: search, mode: 'insensitive' } },
         { module: { displayName: { contains: search, mode: 'insensitive' } } },
       ];
     }
@@ -313,6 +314,7 @@ export class RolesService {
         select: {
           id: true,
           name: true,
+          description: true,
           module: true,
         },
       }),

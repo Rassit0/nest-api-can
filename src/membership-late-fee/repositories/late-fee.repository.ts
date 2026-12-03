@@ -121,6 +121,19 @@ export class LateFeeRepository {
     });
   }
 
+  async findExistingLateFeeChargeReadOnly(parentChargeId: string) {
+    return this.prisma.charge.findFirst({
+      where: {
+        parentChargeId,
+        membershipCharges: {
+          some: {
+            type: TypeMembershipCharge.LATE_FEE,
+          },
+        },
+      },
+    });
+  }
+
   async findExistingLateFeeCharge(
     tx: Prisma.TransactionClient,
     parentChargeId: string,
@@ -167,7 +180,7 @@ export class LateFeeRepository {
     data: Prisma.ChargeUncheckedCreateInput,
   ) {
     try {
-      await tx.charge.create({
+      return await tx.charge.create({
         data,
       });
     } catch (error) {
@@ -176,7 +189,7 @@ export class LateFeeRepository {
         error.code === 'P2002'
       ) {
         // Ignoramos la restricción única asumiendo que otro worker/proceso ya la creó.
-        return;
+        return null;
       }
       throw error;
     }

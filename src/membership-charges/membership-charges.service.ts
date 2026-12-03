@@ -124,6 +124,20 @@ export class MembershipChargesService {
     );
   }
 
+  public isDailyProcessing(): boolean {
+    return this.isProcessing;
+  }
+
+  public tryAcquireDailyLock(): boolean {
+    if (this.isProcessing) return false;
+    this.isProcessing = true;
+    return true;
+  }
+
+  public releaseDailyLock(): void {
+    this.isProcessing = false;
+  }
+
   /**
    * [PROCESO CRON DIARIO]
    * Orquesta la evaluación masiva de todas las membresías activas del sistema.

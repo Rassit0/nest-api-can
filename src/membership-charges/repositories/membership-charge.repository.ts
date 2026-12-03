@@ -57,7 +57,7 @@ export class MembershipChargeRepository {
   }
 
   async checkRegistrationChargeExists(
-    tx: Prisma.TransactionClient,
+    tx: Prisma.TransactionClient | PrismaService,
     membershipId: string,
     billingYear: number,
     billingMonth: number,
@@ -75,7 +75,7 @@ export class MembershipChargeRepository {
   }
 
   async checkSeasonChargeExists(
-    tx: Prisma.TransactionClient,
+    tx: Prisma.TransactionClient | PrismaService,
     membershipId: string,
     billingYear: number,
     billingMonth: number,

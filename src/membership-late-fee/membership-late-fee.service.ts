@@ -16,6 +16,44 @@ import {
   ChargeWithLateFeeRelations,
 } from './repositories/late-fee.repository';
 
+export interface LateFeeSkippedReason {
+  reason: string;
+  count: number;
+}
+
+export interface LateFeePreviewItem {
+  baseChargeId: string;
+  membershipId: string | null;
+  description: string;
+  dueDate: Date;
+  action: 'CREATE' | 'UPDATE';
+  amount: number;
+  deltaAmount: number;
+  penaltyDays: number;
+  source: 'EXISTING_CHARGE' | 'PENDING_MEMBERSHIP_CHARGE';
+}
+
+export interface LateFeeRegularizationReport {
+  concurrentSkip: boolean;
+  evaluatedCharges: number;
+  lateFeesDetected: number;
+  lateFeesToRegularize: number;
+  lateFeesRegularized: number;
+  createdCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  skippedReasons: LateFeeSkippedReason[];
+  totalAmount: number;
+  items: LateFeePreviewItem[];
+  warnings: string[];
+  errors: string[];
+}
+
+type LateFeeProcessOutcome =
+  | { status: 'CREATED'; amount: number; deltaAmount: number; penaltyDays: number }
+  | { status: 'UPDATED'; amount: number; deltaAmount: number; penaltyDays: number }
+  | { status: 'SKIPPED'; reason: string };
+
 @Injectable()
 export class MembershipLateFeeService {
   private readonly logger = new Logger(MembershipLateFeeService.name);
@@ -26,26 +64,202 @@ export class MembershipLateFeeService {
     private readonly lateFeeRepo: LateFeeRepository,
   ) {}
 
+  public isDailyProcessing(): boolean {
+    return this.isProcessing;
+  }
+
   /**
    * Proceso principal para aplicar recargos a todos los cargos vencidos en el sistema.
    * Este método puede ser llamado por un Cron Job todas las noches.
    */
   async applyDailyLateFees() {
+    await this.applyDailyLateFeesWithReport();
+  }
+
+  /**
+   * Previsualización de solo lectura (sin escrituras en base de datos) de las moras
+   * aplicables sobre los cargos vencidos ya existentes en el sistema.
+   */
+  async previewDailyLateFees(
+    evaluationDate: Date = DateUtils.getEndOfLocalDayInUTC(new Date()),
+  ): Promise<LateFeeRegularizationReport> {
+    const overdueCharges =
+      await this.lateFeeRepo.findOverdueCharges(evaluationDate);
+
+    const skippedMap = new Map<string, number>();
+    const addSkip = (reason: string) =>
+      skippedMap.set(reason, (skippedMap.get(reason) || 0) + 1);
+
+    const items: LateFeePreviewItem[] = [];
+    let skippedCount = 0;
+    let totalAmount = 0;
+
+    for (const baseCharge of overdueCharges) {
+      const billingConfig =
+        baseCharge.membershipCharges?.[0]?.playerMembership?.teamSeason
+          ?.billingConfig;
+      const membershipId =
+        baseCharge.membershipCharges?.[0]?.playerMembershipId || null;
+
+      if (!billingConfig?.lateFeeEnabled) {
+        skippedCount++;
+        addSkip('Mora deshabilitada en la configuración de temporada');
+        continue;
+      }
+
+      const preview = this.calculateLateFee(baseCharge, evaluationDate);
+      if (preview.totalLateFeeAmount <= 0) {
+        skippedCount++;
+        addSkip('Dentro del período de gracia o sin días penalizables');
+        continue;
+      }
+
+      const existingLateFee =
+        await this.lateFeeRepo.findExistingLateFeeChargeReadOnly(baseCharge.id);
+
+      if (existingLateFee) {
+        const previousAmount = Number(existingLateFee.amount);
+        const pendingAmount = Number(existingLateFee.pendingAmount);
+
+        const isCompletelyUnpaid =
+          existingLateFee.status === StatusCharge.PENDING &&
+          previousAmount === pendingAmount;
+
+        if (isCompletelyUnpaid) {
+          if (preview.totalLateFeeAmount !== previousAmount) {
+            const delta = Number(
+              (preview.totalLateFeeAmount - previousAmount).toFixed(2),
+            );
+            items.push({
+              baseChargeId: baseCharge.id,
+              membershipId,
+              description: baseCharge.description?.trim() || 'Cargo original',
+              dueDate: baseCharge.dueDate,
+              action: 'UPDATE',
+              amount: preview.totalLateFeeAmount,
+              deltaAmount: delta,
+              penaltyDays: preview.penaltyDays,
+              source: 'EXISTING_CHARGE',
+            });
+            totalAmount += Math.max(0, delta);
+          } else {
+            skippedCount++;
+            addSkip('Mora ya generada y actualizada');
+          }
+        } else if (
+          existingLateFee.status === StatusCharge.PENDING ||
+          existingLateFee.status === StatusCharge.PARTIAL ||
+          existingLateFee.status === StatusCharge.PAID
+        ) {
+          const difference = Number(
+            (preview.totalLateFeeAmount - previousAmount).toFixed(2),
+          );
+          if (difference > 0) {
+            items.push({
+              baseChargeId: baseCharge.id,
+              membershipId,
+              description: baseCharge.description?.trim() || 'Cargo original',
+              dueDate: baseCharge.dueDate,
+              action: 'UPDATE',
+              amount: preview.totalLateFeeAmount,
+              deltaAmount: difference,
+              penaltyDays: preview.penaltyDays,
+              source: 'EXISTING_CHARGE',
+            });
+            totalAmount += difference;
+          } else {
+            skippedCount++;
+            addSkip('Mora ya generada y actualizada');
+          }
+        } else {
+          skippedCount++;
+          addSkip('Cargo de mora en estado no regularizable');
+        }
+      } else {
+        items.push({
+          baseChargeId: baseCharge.id,
+          membershipId,
+          description: baseCharge.description?.trim() || 'Cargo original',
+          dueDate: baseCharge.dueDate,
+          action: 'CREATE',
+          amount: preview.totalLateFeeAmount,
+          deltaAmount: preview.totalLateFeeAmount,
+          penaltyDays: preview.penaltyDays,
+          source: 'EXISTING_CHARGE',
+        });
+        totalAmount += preview.totalLateFeeAmount;
+      }
+    }
+
+    return {
+      concurrentSkip: false,
+      evaluatedCharges: overdueCharges.length,
+      lateFeesDetected: items.length,
+      lateFeesToRegularize: items.length,
+      lateFeesRegularized: 0,
+      createdCount: 0,
+      updatedCount: 0,
+      skippedCount,
+      skippedReasons: Array.from(skippedMap.entries()).map(([reason, count]) => ({
+        reason,
+        count,
+      })),
+      totalAmount: Number(totalAmount.toFixed(2)),
+      items,
+      warnings: [],
+      errors: [],
+    };
+  }
+
+  /**
+   * Ejecuta la regularización de moras sobre todos los cargos vencidos y devuelve
+   * métricas detalladas y verificables de la operación.
+   */
+  async applyDailyLateFeesWithReport(
+    evaluationDate: Date = DateUtils.getEndOfLocalDayInUTC(new Date()),
+  ): Promise<LateFeeRegularizationReport> {
     if (this.isProcessing) {
-      this.logger.warn(
-        'El proceso diario de cálculo de recargos ya se encuentra en ejecución. Omitiendo llamada concurrente.',
-      );
-      return;
+      const warning =
+        'El proceso diario de cálculo de recargos ya se encuentra en ejecución. Omitiendo llamada concurrente.';
+      this.logger.warn(warning);
+      return {
+        concurrentSkip: true,
+        evaluatedCharges: 0,
+        lateFeesDetected: 0,
+        lateFeesToRegularize: 0,
+        lateFeesRegularized: 0,
+        createdCount: 0,
+        updatedCount: 0,
+        skippedCount: 0,
+        skippedReasons: [],
+        totalAmount: 0,
+        items: [],
+        warnings: [warning],
+        errors: [],
+      };
     }
 
     this.isProcessing = true;
+    const skippedMap = new Map<string, number>();
+    const addSkip = (reason: string) =>
+      skippedMap.set(reason, (skippedMap.get(reason) || 0) + 1);
+
+    let evaluatedCharges = 0;
+    let lateFeesDetected = 0;
+    let createdCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+    let totalAmount = 0;
+    const items: LateFeePreviewItem[] = [];
+    const warnings: string[] = [];
+    const errors: string[] = [];
+
     try {
       this.logger.log('Iniciando proceso diario de cálculo de recargos...');
 
-      const evaluationDate = DateUtils.getEndOfLocalDayInUTC(new Date());
-
       const overdueCharges =
         await this.lateFeeRepo.findOverdueCharges(evaluationDate);
+      evaluatedCharges = overdueCharges.length;
 
       this.logger.log(
         `Se encontraron ${overdueCharges.length} cargos vencidos base.`,
@@ -57,19 +271,71 @@ export class MembershipLateFeeService {
 
         for (const baseCharge of chunk) {
           try {
-            await this.prisma.$transaction(
+            const outcome = await this.prisma.$transaction(
               async (tx) => {
-                await this.processChargeLateFee(tx, baseCharge, evaluationDate);
+                return await this.processChargeLateFee(
+                  tx,
+                  baseCharge,
+                  evaluationDate,
+                );
               },
               {
                 maxWait: 5000,
                 timeout: 15000,
               },
             );
-          } catch (error) {
+
+            const membershipId =
+              baseCharge.membershipCharges?.[0]?.playerMembershipId || null;
+
+            if (outcome.status === 'CREATED') {
+              lateFeesDetected++;
+              createdCount++;
+              totalAmount += outcome.deltaAmount;
+              items.push({
+                baseChargeId: baseCharge.id,
+                membershipId,
+                description: baseCharge.description?.trim() || 'Cargo original',
+                dueDate: baseCharge.dueDate,
+                action: 'CREATE',
+                amount: outcome.amount,
+                deltaAmount: outcome.deltaAmount,
+                penaltyDays: outcome.penaltyDays,
+                source: 'EXISTING_CHARGE',
+              });
+            } else if (outcome.status === 'UPDATED') {
+              lateFeesDetected++;
+              updatedCount++;
+              totalAmount += Math.max(0, outcome.deltaAmount);
+              items.push({
+                baseChargeId: baseCharge.id,
+                membershipId,
+                description: baseCharge.description?.trim() || 'Cargo original',
+                dueDate: baseCharge.dueDate,
+                action: 'UPDATE',
+                amount: outcome.amount,
+                deltaAmount: outcome.deltaAmount,
+                penaltyDays: outcome.penaltyDays,
+                source: 'EXISTING_CHARGE',
+              });
+            } else {
+              skippedCount++;
+              addSkip(outcome.reason);
+              if (outcome.reason.includes('concurrente')) {
+                warnings.push(
+                  `Cargo ${baseCharge.id}: ${outcome.reason}`,
+                );
+              }
+            }
+          } catch (error: unknown) {
+            const errorMessage =
+              error instanceof Error ? error.message : 'Error inesperado';
             this.logger.error(
               `Error procesando recargos para el cargo ID ${baseCharge.id}:`,
               error,
+            );
+            errors.push(
+              `Error al regularizar mora del cargo ${baseCharge.id}: ${errorMessage}`,
             );
           }
         }
@@ -79,18 +345,53 @@ export class MembershipLateFeeService {
     } finally {
       this.isProcessing = false;
     }
+
+    const lateFeesRegularized = createdCount + updatedCount;
+    return {
+      concurrentSkip: false,
+      evaluatedCharges,
+      lateFeesDetected,
+      lateFeesToRegularize: lateFeesDetected,
+      lateFeesRegularized,
+      createdCount,
+      updatedCount,
+      skippedCount,
+      skippedReasons: Array.from(skippedMap.entries()).map(([reason, count]) => ({
+        reason,
+        count,
+      })),
+      totalAmount: Number(totalAmount.toFixed(2)),
+      items,
+      warnings,
+      errors,
+    };
   }
 
   /**
-   * Lógica interna para evaluar y aplicar la mora a un cargo individual (CRON)
+   * Lógica interna para evaluar y aplicar la mora a un cargo individual (CRON / Regularización)
    */
   private async processChargeLateFee(
     tx: Prisma.TransactionClient,
     baseCharge: ChargeWithLateFeeRelations,
     evaluationDate: Date,
-  ) {
+  ): Promise<LateFeeProcessOutcome> {
+    const billingConfig =
+      baseCharge.membershipCharges?.[0]?.playerMembership?.teamSeason
+        ?.billingConfig;
+    if (!billingConfig?.lateFeeEnabled) {
+      return {
+        status: 'SKIPPED',
+        reason: 'Mora deshabilitada en la configuración de temporada',
+      };
+    }
+
     const preview = this.calculateLateFee(baseCharge, evaluationDate);
-    if (preview.totalLateFeeAmount <= 0) return;
+    if (preview.totalLateFeeAmount <= 0) {
+      return {
+        status: 'SKIPPED',
+        reason: 'Dentro del período de gracia o sin días penalizables',
+      };
+    }
 
     const existingLateFeeCharge =
       await this.lateFeeRepo.findExistingLateFeeCharge(tx, baseCharge.id);
@@ -115,7 +416,17 @@ export class MembershipLateFeeService {
               description: `Mora sobre: ${baseCharge.description?.trim() || 'Cargo original'} (${preview.penaltyDays} x ${preview.lateFeePerDay}/día)`,
             },
           );
+          return {
+            status: 'UPDATED',
+            amount: preview.totalLateFeeAmount,
+            deltaAmount: Number((preview.totalLateFeeAmount - previousAmount).toFixed(2)),
+            penaltyDays: preview.penaltyDays,
+          };
         }
+        return {
+          status: 'SKIPPED',
+          reason: 'Mora ya generada y actualizada',
+        };
       } else if (
         existingLateFeeCharge.status === StatusCharge.PENDING ||
         existingLateFeeCharge.status === StatusCharge.PARTIAL ||
@@ -138,11 +449,26 @@ export class MembershipLateFeeService {
               description: `Mora sobre: ${baseCharge.description?.trim() || 'Cargo original'} (${preview.penaltyDays} x ${preview.lateFeePerDay}/día)`,
             },
           );
+          return {
+            status: 'UPDATED',
+            amount: preview.totalLateFeeAmount,
+            deltaAmount: Number(difference.toFixed(2)),
+            penaltyDays: preview.penaltyDays,
+          };
         }
+        return {
+          status: 'SKIPPED',
+          reason: 'Mora ya generada y actualizada',
+        };
       }
+
+      return {
+        status: 'SKIPPED',
+        reason: 'Cargo de mora en estado no regularizable',
+      };
     } else {
       const membershipChargeRelation = baseCharge.membershipCharges[0];
-      await this.lateFeeRepo.createLateFeeCharge(tx, {
+      const created = await this.lateFeeRepo.createLateFeeCharge(tx, {
         parentChargeId: baseCharge.id,
         chargeCategory: 'LATE_FEE',
         description: `Mora sobre: ${baseCharge.description?.trim() || 'Cargo original'} (${preview.penaltyDays} días de retraso)`,
@@ -158,6 +484,18 @@ export class MembershipLateFeeService {
           },
         },
       });
+      if (created === null) {
+        return {
+          status: 'SKIPPED',
+          reason: 'Omitido por ejecución concurrente (mora creada por otro proceso)',
+        };
+      }
+      return {
+        status: 'CREATED',
+        amount: preview.totalLateFeeAmount,
+        deltaAmount: preview.totalLateFeeAmount,
+        penaltyDays: preview.penaltyDays,
+      };
     }
   }
 

@@ -12,6 +12,7 @@ import {
 } from '@nestjs/common';
 import { Request } from 'express';
 import { MembershipRegularizationService } from './services/membership-regularization.service';
+import { MembershipMassRegularizationService } from './services/membership-mass-regularization.service';
 import { RegularizeMembershipChargeDto } from './dto/regularize-membership-charge.dto';
 import { MembershipChargesService } from './membership-charges.service';
 import { CreateMembershipChargeDto } from './dto/create-membership-charge.dto';
@@ -46,7 +47,72 @@ export class MembershipChargesController {
   constructor(
     private readonly membershipChargesService: MembershipChargesService,
     private readonly membershipRegularizationService: MembershipRegularizationService,
+    private readonly membershipMassRegularizationService: MembershipMassRegularizationService,
   ) {}
+
+  @Get('regularize-mass/preview')
+  @ApiOperation({
+    summary: 'Previsualizar regularización integral de membresías y mora',
+    description:
+      'Simula sin escribir en base de datos los cargos de membresías pendientes exigibles y las moras aplicables.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Previsualización de regularización generada correctamente.',
+  })
+  @RequirePermissions('REGULARIZE_MEMBERSHIP_CHARGES')
+  async previewMassRegularization() {
+    const data =
+      await this.membershipMassRegularizationService.previewMassRegularization();
+
+    return {
+      message: 'Previsualización de regularización integral obtenida correctamente.',
+      data,
+    };
+  }
+
+  @Post('regularize-mass')
+  @ApiOperation({
+    summary: 'Ejecutar regularización integral de membresías y mora',
+    description:
+      'Detecta y genera cargos de membresías pendientes exigibles y posteriormente regulariza las moras aplicables.',
+  })
+  @ApiResponse({
+    status: 201,
+    description: 'Regularización integral ejecutada.',
+  })
+  @RequirePermissions('REGULARIZE_MEMBERSHIP_CHARGES')
+  async executeMassRegularization() {
+    const data =
+      await this.membershipMassRegularizationService.executeMassRegularization();
+
+    return {
+      message: data.completed
+        ? 'Regularización integral de membresías y mora ejecutada correctamente.'
+        : 'La regularización integral finalizó con advertencias o errores.',
+      data,
+    };
+  }
+
+  @Post('apply-mass')
+  @ApiOperation({
+    summary: 'Regularizar membresías y moras masivamente (alias compatible)',
+    description:
+      'Alias compatible de regularize-mass: genera cargos de membresías pendientes exigibles y regulariza las moras aplicables.',
+  })
+  @ApiResponse({ status: 201, description: 'Proceso ejecutado.' })
+  @RequirePermissions('REGULARIZE_MEMBERSHIP_CHARGES')
+  async applyMassRegularization() {
+    const data =
+      await this.membershipMassRegularizationService.executeMassRegularization();
+
+    return {
+      message: data.completed
+        ? 'Regularización integral de membresías y mora ejecutada correctamente.'
+        : 'La regularización integral finalizó con advertencias o errores.',
+      data,
+    };
+  }
 
   @Post('preview')
   @ApiOperation({
