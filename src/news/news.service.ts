@@ -2,6 +2,12 @@ import { Injectable, NotFoundException, Logger, BadRequestException } from '@nes
 import { PrismaService } from '../prisma.service';
 import { CreateNewsDto } from './dto/create-news.dto';
 import { UpdateNewsDto } from './dto/update-news.dto';
+import {
+  NEWS_SORTABLE_FIELDS,
+  NewsSortField,
+  QueryNewsDto,
+} from './dto/query-news.dto';
+import { OrderBy } from '../common/dto/pagination';
 import { NewsStatus, NewsAssetStatus, Prisma } from '../generated/prisma/client';
 import { StorageService } from '../storage/storage.service';
 import { generateSlug } from '../common/utils/slug.util';
@@ -111,14 +117,53 @@ export class NewsService {
     }
   }
 
-  async findAll() {
+  private buildOrderBy(
+    query?: QueryNewsDto,
+  ):
+    | Prisma.NewsOrderByWithRelationInput
+    | Prisma.NewsOrderByWithRelationInput[] {
+    const rawField = query?.sortField;
+    const isWhitelistedField =
+      !!rawField &&
+      (NEWS_SORTABLE_FIELDS as readonly string[]).includes(rawField);
+    const sortField: NewsSortField = isWhitelistedField
+      ? rawField
+      : 'createdAt';
+
+    const rawOrder = query?.orderBy;
+    const direction: Prisma.SortOrder =
+      rawOrder === OrderBy.ASC || rawOrder === OrderBy.DESC
+        ? rawOrder
+        : sortField === 'createdAt'
+          ? 'desc'
+          : 'asc';
+
+    if (sortField === 'createdAt') {
+      return { createdAt: direction };
+    }
+
+    if (sortField === 'category') {
+      return [{ category: { name: direction } }, { createdAt: 'desc' }];
+    }
+
+    if (sortField === 'publishedAt') {
+      return [
+        { publishedAt: { sort: direction, nulls: 'last' } },
+        { createdAt: 'desc' },
+      ];
+    }
+
+    return [{ [sortField]: direction }, { createdAt: 'desc' }];
+  }
+
+  async findAll(query?: QueryNewsDto) {
     const news = await this.prisma.news.findMany({
       include: {
         category: {
           select: { id: true, name: true, slug: true }
         }
       },
-      orderBy: { createdAt: 'desc' },
+      orderBy: this.buildOrderBy(query),
     });
     return news.map(n => {
       const { categoryId, ...rest } = n;

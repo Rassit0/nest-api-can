@@ -1,6 +1,10 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { NewsService } from './news.service';
 import { NewsAssetStatus } from '../generated/prisma/client';
+import { OrderBy } from '../common/dto/pagination';
+import { QueryNewsDto } from './dto/query-news.dto';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 
 import { PrismaService } from '../prisma.service';
 import { StorageService } from '../storage/storage.service';
@@ -316,6 +320,85 @@ describe('NewsService', () => {
       // 12. findPublicBySlug hydration
       expect(result.contentSchemaVersion).toBe(1);
       expect((result.structuredContent as any).content[0].props.url).toBe('url-a');
+    });
+  });
+
+  describe('findAll sorting and QueryNewsDto validation', () => {
+    it('uses createdAt desc by default when query is omitted', async () => {
+      await service.findAll();
+      expect(prisma.news.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          orderBy: { createdAt: 'desc' },
+        }),
+      );
+    });
+
+    it('sorts by whitelisted scalar field with createdAt desc tie-breaker', async () => {
+      await service.findAll({ sortField: 'status', orderBy: OrderBy.ASC });
+      expect(prisma.news.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
+        }),
+      );
+
+      await service.findAll({ sortField: 'title', orderBy: OrderBy.DESC });
+      expect(prisma.news.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          orderBy: [{ title: 'desc' }, { createdAt: 'desc' }],
+        }),
+      );
+    });
+
+    it('sorts category by nested category name', async () => {
+      await service.findAll({ sortField: 'category', orderBy: OrderBy.ASC });
+      expect(prisma.news.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          orderBy: [{ category: { name: 'asc' } }, { createdAt: 'desc' }],
+        }),
+      );
+    });
+
+    it('sorts publishedAt with nulls last in both asc and desc', async () => {
+      await service.findAll({ sortField: 'publishedAt', orderBy: OrderBy.DESC });
+      expect(prisma.news.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          orderBy: [
+            { publishedAt: { sort: 'desc', nulls: 'last' } },
+            { createdAt: 'desc' },
+          ],
+        }),
+      );
+    });
+
+    it('falls back to createdAt when an unwhitelisted field is passed directly', async () => {
+      await service.findAll({ sortField: 'passwordHash' as any, orderBy: OrderBy.ASC });
+      expect(prisma.news.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          orderBy: { createdAt: 'asc' },
+        }),
+      );
+    });
+
+    it('validates allowed sortField and orderBy values in QueryNewsDto', async () => {
+      const validDto = plainToInstance(QueryNewsDto, {
+        sortField: 'publishedAt',
+        orderBy: 'desc',
+      });
+      expect(await validate(validDto)).toHaveLength(0);
+
+      const invalidFieldDto = plainToInstance(QueryNewsDto, {
+        sortField: 'nonExistentColumn',
+        orderBy: 'asc',
+      });
+      const fieldErrors = await validate(invalidFieldDto);
+      expect(fieldErrors.some((e) => e.property === 'sortField')).toBe(true);
+
+      const invalidOrderDto = plainToInstance(QueryNewsDto, {
+        sortField: 'title',
+        orderBy: 'random',
+      });
+      const orderErrors = await validate(invalidOrderDto);
+      expect(orderErrors.some((e) => e.property === 'orderBy')).toBe(true);
     });
   });
 });

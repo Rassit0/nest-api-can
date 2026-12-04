@@ -1,8 +1,9 @@
-import { Controller, Get, Post, Body, Patch, Param, Delete, UseGuards, UseInterceptors, UploadedFile, BadRequestException, ParseUUIDPipe, Req } from '@nestjs/common';
+import { Controller, Get, Post, Body, Patch, Param, Delete, Query, UseGuards, UseInterceptors, UploadedFile, BadRequestException, ParseUUIDPipe, Req } from '@nestjs/common';
 import { NewsService } from './news.service';
 import { NewsAssetService } from './news-asset.service';
 import { CreateNewsDto } from './dto/create-news.dto';
 import { UpdateNewsDto } from './dto/update-news.dto';
+import { QueryNewsDto } from './dto/query-news.dto';
 import { AuthGuard } from '@nestjs/passport';
 import { UserRoleGuard } from '../auth/guards/user-role/user-role.guard';
 import { RequirePermissions } from '../auth/decorators/permissions.decorator';
@@ -70,8 +71,8 @@ export class NewsController {
 
   @Get()
   @RequirePermissions('READ_NEWS')
-  findAll() {
-    return this.newsService.findAll();
+  findAll(@Query() query: QueryNewsDto) {
+    return this.newsService.findAll(query);
   }
 
   @Get(':id')
